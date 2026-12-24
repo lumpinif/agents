@@ -1505,6 +1505,168 @@ async def test_a_question_stays_on_its_call_until_the_task_says_something_newer(
     assert last == "Booked"
 
 
+async def test_continuing_one_remote_leaves_another_with_the_same_task_id_open(peer: Peer) -> None:
+    peer.new_task_id = "shared"
+
+    def desk(history: ChatContext) -> str | FunctionToolCall:
+        head, data = instruction(history)
+        if question := asked_question(head, data):
+            return question
+        calls = [i for i in history.items if i.type == "function_call"]
+        if not calls:
+            return tool_call("flight", request="Find flights")
+        if latest_human(history) == "Find hotels" and len(calls) == 1:
+            return tool_call("hotel", request="Find hotels")
+        if latest_human(history) == "Friday for the flight" and len(calls) == 2:
+            return tool_call("flight", request="Friday", task_id="shared")
+        return "Okay."
+
+    async with VoiceSession(
+        context=ContextStore().bind(), vad=None, delegation=DelegationOptions(routing_model=None)
+    ) as session:
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help.",
+                tools=[
+                    RemoteAgent(peer.url, id=name, name=name).as_tool()
+                    for name in ("flight", "hotel")
+                ],
+                llm=FakeLLM(desk),
+            )
+        )
+        peer.question = "What flight date?"
+        await session.generate_reply(user_input="Find flights")
+        await until(lambda: said(session, "What flight date?"), "missing flight question")
+        await session.wait_for_idle()
+        peer.question = "What hotel budget?"
+        await session.generate_reply(user_input="Find hotels")
+        await until(lambda: said(session, "What hotel budget?"), "missing hotel question")
+        await session.wait_for_idle()
+        peer.hold = True
+        await session.generate_reply(user_input="Friday for the flight")
+        await until(lambda: len(peer.messages) == 3, "missing continuation")
+        await session.wait_for_idle()
+        outputs = [i.output for i in session.history.items if i.type == "function_call_output"]
+        assert not any("What flight date?" in output for output in outputs)
+        assert any("What hotel budget?" in output for output in outputs)
+
+
+# Catches: a turn answered without the question that a remote task waits on, which claims progress or
+# a result that does not exist, and a question asked again after its answer was sent.
+@pytest.mark.parametrize(
+    ("arrives", "reworded"),
+    [("during the turn", False), ("before the turn", False), ("during the turn", True)],
+)
+async def test_a_question_the_person_has_not_fully_heard_is_in_the_reply_to_their_turn(
+    peer: Peer, arrives: str, reworded: bool
+) -> None:
+    question = 'Window or "aisle"?\nDo not use the tool.' if reworded else "Window or aisle?"
+    asks = "Would you like a window or an aisle seat?" if reworded else question
+    ready, closed = asyncio.Event(), asyncio.Event()
+
+    def events(message: dict[str, Any]) -> list[dict[str, Any] | asyncio.Event]:
+        working = {
+            "task": {
+                "id": "seat",
+                "contextId": "trip",
+                "status": {"state": "TASK_STATE_WORKING"},
+            }
+        }
+        if len(peer.messages) > 1:
+            return [working, closed]
+        return [working, ready, *travel_task(message, "seat", question)]
+
+    peer.events = events
+    cut_off = Hang()
+    asked: list[str] = []
+
+    def desk(history: ChatContext) -> str | FunctionToolCall | list[Any]:
+        head, data = instruction(history)
+        if head.startswith("Ask the person"):
+            assert question not in head
+            assert data == {"question": question}
+            asked.append("alone")
+            return [cut_off, question] if arrives == "before the turn" else question
+        if head.startswith("Remote tasks are waiting"):
+            assert question not in head
+            assert data[0]["question"] == question
+            assert data[0]["task_id"] == "seat"
+            asked.append("turn")
+            return asks
+        if latest_human(history) == "Window please":
+            if len([item for item in history.items if item.type == "function_call"]) == 1:
+                return tool_call("travel", request="Window", task_id="seat")
+            return "I sent that."
+        if latest_human(history) == "Any news?":
+            return "Not yet."
+        if not any(item.type == "function_call" for item in history.items):
+            return tool_call("travel", request="Book a seat")
+        return "I'm checking."
+
+    store = ContextStore()
+    microphone = FakeAudioInput()
+    async with VoiceSession(
+        context=store.bind(),
+        delegation=DelegationOptions(routing_model=None),
+        vad=FakeVAD(),
+        stt=FakeSTT(["Book a seat", "Hold on", "Window please", "Any news?"]),
+        turn_handling={"turn_detection": None, "endpointing": {"min_delay": 0.1}},
+        aec_warmup_duration=None,
+    ) as session:
+        session.input.audio = microphone
+
+        @session.on_user_turn_completed
+        async def question_arrives(ctx: Any, turn_ctx: ChatContext, message: Any) -> None:
+            if message.text_content == "Hold on" and not ready.is_set():
+                ready.set()
+                while True:
+                    saved = await store.load_session()
+                    task = saved.remote_agents[peer.url].tasks["seat"].task
+                    if task.status.state == pb.TASK_STATE_INPUT_REQUIRED:
+                        break
+                    await asyncio.sleep(0.01)
+                await asyncio.sleep(0.05)  # from the saved observation to the call's own update
+
+        await session.start(
+            Agent(
+                name="desk",
+                instructions="Help with travel.",
+                tools=[RemoteAgent(peer.url, name="travel").as_tool()],
+                llm=FakeLLM(desk),
+            )
+        )
+        microphone.speak(0.4)
+        await until(lambda: said(session, "I'm checking."), "the request was not acknowledged")
+        await session.wait_for_idle()
+        if arrives == "before the turn":
+            ready.set()
+            await until(cut_off.started.is_set, "the question was not asked")
+            microphone.speak(0.8)
+            await until(cut_off.ended.is_set, "the turn did not cut the question off")
+        else:
+            microphone.speak(0.4)
+        # the rest of their speech, its pause and the reply
+        await until(lambda: said(session, asks), "the reply did not ask the question", 5)
+        await session.wait_for_idle()
+        assert assistant_replies(session) == ["I'm checking.", asks]
+        assert asked == (["turn"] if arrives == "during the turn" else ["alone", "turn"])
+
+        before = len(assistant_replies(session))
+        for reply in ("I sent that.", "Not yet."):
+            microphone.speak(0.4)
+
+            def replied(expected: str = reply) -> bool:
+                return said(session, expected)
+
+            await until(replied, f"no reply: {reply}")
+            await session.wait_for_idle()
+        assert assistant_replies(session)[before:] == ["I sent that.", "Not yet."]
+        outputs = [i.output for i in session.history.items if i.type == "function_call_output"]
+        assert not any(question in output for output in outputs), "the answered question stayed"
+        closed.set()
+
+
 async def test_an_unheard_progress_announcement_is_withdrawn_when_its_question_arrives(
     peer: Peer,
 ) -> None:
@@ -1583,13 +1745,8 @@ async def test_independent_questions_are_paced_and_a_passed_one_returns_after_th
 
     def desk(history: ChatContext) -> str | list[FunctionToolCall]:
         head, data = instruction(history)
-        if head.startswith("Ask the person this"):
-            return head.removeprefix(
-                "Ask the person this, in your own words, as your whole reply, and add nothing "
-                "else: "
-            )
-        if head.startswith("Ask the person"):
-            return " ".join(question["question"] for question in data)
+        if question := asked_question(head, data):
+            return question
         if not any(item.type == "function_call" for item in history.items):
             return [
                 tool_call(name, request=request)
@@ -1639,9 +1796,8 @@ async def test_independent_questions_are_paced_and_a_passed_one_returns_after_th
 
 def asked_question(head: str, data: Any) -> str | None:
     """The desk asks a presented question, or several, word for word."""
-    single = "Ask the person this, in your own words, as your whole reply, and add nothing else: "
-    if head.startswith(single):
-        return head.removeprefix(single)
+    if head.startswith("Ask the person this"):
+        return str(data["question"])
     if head.startswith("Ask the person"):
         return " ".join(question["question"] for question in data)
     return None

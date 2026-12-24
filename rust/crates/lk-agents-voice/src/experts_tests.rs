@@ -962,3 +962,43 @@ fn a_remote_question_names_the_task_that_asked_it() {
     assert_eq!(experts.asking_task("call_1", "r1"), Some("AT_refund-9"));
     assert_eq!(experts.asking_task("call_2", "r2"), None, "a local question has no remote task");
 }
+
+#[test]
+fn a_question_the_person_has_not_fully_heard_joins_the_reply_to_their_turn() {
+    let tools = [expert("flights")];
+    let open = floor(&tools);
+    let busy = Floor { free: false, ..open };
+    let question = [trip_question("flight", "Window or aisle?")];
+    let mut experts = Experts::default();
+    experts.open("flight", expert("flights"));
+    experts.ask("flight", "flight_q", "Window or aisle?".into(), false, None);
+
+    // It arrived while the person spoke.
+    let reply = SpeechId(1);
+    assert_eq!(experts.take_unheard_questions(busy), question);
+    experts.presenting(reply, vec![trip_pending("flight")]);
+    experts.person_turn();
+    assert_eq!(experts.next(open), None, "the reply asks it");
+    // They cut the reply off, so the next one asks it again.
+    experts.presentation_ended(reply);
+    let reply = SpeechId(2);
+    assert_eq!(experts.take_unheard_questions(busy), question);
+    experts.presenting(reply, vec![trip_pending("flight")]);
+    experts.person_turn();
+    experts.delivered(reply);
+    experts.presentation_ended(reply);
+    // Heard in full: their next turn can answer it.
+    assert_eq!(experts.take_unheard_questions(busy), []);
+    assert_eq!(experts.collect(open), [trip_pending("flight")]);
+}
+
+#[test]
+fn a_verbatim_question_does_not_join_a_reply() {
+    let tools = [expert("flights")];
+    let open = floor(&tools);
+    let mut experts = Experts::default();
+    experts.open("flight", expert("flights"));
+    experts.ask("flight", "flight_q", "Do you accept the terms?".into(), true, None);
+    assert_eq!(experts.take_unheard_questions(Floor { free: false, ..open }), []);
+    assert!(matches!(experts.next(open), Some(Presentation::Questions(_))));
+}

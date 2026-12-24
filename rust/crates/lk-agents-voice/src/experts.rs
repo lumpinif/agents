@@ -501,7 +501,7 @@ impl Experts {
     fn awaiting_person(&self) -> BTreeMap<ExpertKey, usize> {
         let mut awaiting = BTreeMap::new();
         for (output_id, asked) in &self.asked {
-            if !asked.suspended && asked.turn == self.turns {
+            if !asked.suspended && asked.turn >= self.turns {
                 *awaiting.entry(self.expert(output_id).clone()).or_default() += 1;
             }
         }
@@ -543,7 +543,7 @@ impl Experts {
     /// and, the first time, goes back in line behind the questions already waiting.
     fn pass(&mut self) {
         for (output_id, asked) in &mut self.asked {
-            if asked.suspended || asked.passed || asked.turn == self.turns {
+            if asked.suspended || asked.passed || asked.turn >= self.turns {
                 continue;
             }
             asked.passed = true;
@@ -636,6 +636,29 @@ impl Experts {
             };
             self.asked.insert(q.output_id.clone(), asked);
             questions.push(q);
+        }
+        questions
+    }
+
+    /// The questions the person has not fully heard, for the reply to the turn they just took. A
+    /// heard question comes first, because the turn may answer it. A verbatim one is said alone.
+    pub fn take_unheard_questions(&mut self, floor: Floor<'_>) -> Vec<Question> {
+        self.observe(floor);
+        let reaches = |output_id: &str| floor.reaches(&self.delegations[output_id].tool);
+        let verbatim = self.asked.iter().any(|(id, a)| a.suspended && a.verbatim && reaches(id))
+            || self.queue.iter().any(|q| {
+                matches!(q.event, ExpertInboxEvent::Question { verbatim: true, .. })
+                    && reaches(&q.output_id)
+            });
+        if verbatim || !self.awaiting_person().is_empty() {
+            return Vec::new();
+        }
+        let questions = self.take_questions(floor, &BTreeMap::new());
+        for q in &questions {
+            if let Some(asked) = self.asked.get_mut(&q.output_id) {
+                // The turn is counted when its message joins the record, after this.
+                asked.turn = self.turns + 1;
+            }
         }
         questions
     }
@@ -924,6 +947,10 @@ impl Experts {
     /// Scheduled questions have no delivery authority until that speech reports actual words.
     pub fn presenting(&mut self, speech: SpeechId, requests: Vec<PendingRequest>) {
         self.presentations.insert(speech, requests);
+    }
+
+    pub(crate) fn presenting_speeches(&self) -> Vec<SpeechId> {
+        self.presentations.keys().copied().collect()
     }
 
     pub fn delivered(&mut self, speech: SpeechId) -> Vec<InputRequestRef> {

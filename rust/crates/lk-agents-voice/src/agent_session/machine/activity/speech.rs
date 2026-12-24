@@ -315,9 +315,13 @@ impl VoiceDriver {
         }
         let TurnEdits { instructions, mut chat_ctx, user_text } = edits;
         let outcomes = self.include_ready_outcomes(now, chat_ctx.as_mut());
+        let (questions, ask) = self.include_unheard_questions();
         // A preemptive generation for another turn, against a record since changed, or whose
         // request the hook edited, answers a question this turn is not asking.
-        let edited = instructions.is_some() || chat_ctx.is_some() || user_text.is_some();
+        let edited = instructions.is_some()
+            || chat_ctx.is_some()
+            || user_text.is_some()
+            || !questions.is_empty();
         if let Some(preemptive) = self.activity.preemptive.take()
             && (preemptive.turn != info.turn_id
                 || edited
@@ -341,7 +345,9 @@ impl VoiceDriver {
             self.emit_eou_metrics(info, Some(preemptive));
             return;
         }
-        let turn_instructions = self.outcome_instructions(&outcomes);
+        let outcomes_told = self.outcome_instructions(&outcomes);
+        let turn_instructions =
+            outcomes_told.into_iter().chain(ask).reduce(|a, b| format!("{a}\n{b}"));
         let speech = self.start_speech(
             now,
             SpeechSpec {
@@ -359,6 +365,9 @@ impl VoiceDriver {
             },
         );
         self.session.experts.included(speech, outcomes);
+        if !questions.is_empty() {
+            self.presenting_questions(speech, questions);
+        }
     }
 
     /// Emitted once the reply speech exists so it carries its id; never for a turn with no reply.
@@ -935,6 +944,11 @@ impl VoiceDriver {
             };
             (ChatItem::Message(*msg), source)
         });
+        if has_tool_output || tools_running {
+            // The reply sent something instead: a question that it had to ask is still owed.
+            self.session.experts.presentation_ended(speech);
+            self.local_input_presentation_ended(speech);
+        }
         // A realtime generation moves the agent's state before it adds the messages; the pipeline
         // adds its message first.
         let realtime = kind == Some(SpeechKind::Realtime);

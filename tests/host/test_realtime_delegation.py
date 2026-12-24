@@ -49,7 +49,7 @@ class Desk:
 
     def reply(self, history: ChatContext, instructions: str | None) -> RealtimeReply:
         if instructions is not None and instructions.startswith(ASK):
-            return instructions.removeprefix(ASK)
+            return str(json.loads(instructions[instructions.index("{") :])["question"])
         if instructions is not None and instructions.startswith(PROGRESS):
             return "Still checking."
         if instructions is not None and instructions.startswith(OUTCOME):

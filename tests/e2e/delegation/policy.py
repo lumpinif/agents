@@ -25,6 +25,7 @@ OUTCOME = "Present this remote tool outcome to the person"
 OUTCOMES_TOGETHER = "Present these remote tool outcomes to the person"
 # Notes that leave the model to handle the person's latest message.
 NOTES = (
+    "Remote tasks are waiting",
     "Continue the recognized human responses reserved for your remote tools",
     "This human message responds to these presented input requests",
     "This human message answers a question that no longer applies",
@@ -75,6 +76,8 @@ def _frontend(director: Director, chat_ctx: ChatContext, tools: list[str]) -> li
         else ""
     )
     if instruction.startswith(ASK):
+        if JSON_DATA in instruction:
+            return [_data(instruction)["question"]]
         return [instruction.split(": ", 1)[1]]
     if instruction.startswith(ASK_TOGETHER):
         return [" ".join(asked["question"] for asked in _data(instruction))]
