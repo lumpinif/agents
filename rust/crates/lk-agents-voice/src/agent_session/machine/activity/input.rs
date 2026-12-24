@@ -201,11 +201,22 @@ impl VoiceDriver {
     /// Admission belongs to the conversation. Later replies and agent changes must retain
     /// its destination, even after the assistant reply awaiting the detector was interrupted.
     pub(crate) fn input_reserved(&mut self, message: ChatMessage, admission: InputAdmission) {
-        if !admission.observation.is_empty() {
+        let tools = self
+            .activity
+            .toolset
+            .agent
+            .as_ref()
+            .map_or(&[][..], |agent| agent.definition().tools.as_slice());
+        let note = lk_agents_core::session::input::observation(
+            admission.observation,
+            &admission.offered,
+            tools,
+        );
+        if !note.is_empty() {
             let observation = ChatMessage::text(
                 format!("input_route/{}", message.id),
                 Role::System,
-                admission.observation,
+                note,
                 self.step.wall(),
             );
             self.commit_item(observation.into(), Source::InputRouting, Visibility::Model);

@@ -89,8 +89,10 @@ impl Session {
         // The current agent receives the same human message exactly once and a private
         // framework observation. It does not lose the conversational floor to the detector.
         let id = self.mint("input_route");
-        let observation =
-            ChatMessage::text(id, Role::System, admission.observation, self.stamp(now));
+        let frame = &self.state.frames[&self.state.active_frame_id];
+        let tools = &self.config.agents[&frame.agent_name].definition.tools;
+        let note = input::observation(admission.observation, &admission.offered, tools);
+        let observation = ChatMessage::text(id, Role::System, note, self.stamp(now));
         let frame = self.active_frame_mut();
         frame.history.push(observation.into());
         self.phase = Phase::NotStarted;
